@@ -85,4 +85,37 @@ async function postFileToDiscord(buffer, filename, content) {
   if (!res.ok) console.error("Discord file post failed", res.status, await res.text());
 }
 
-module.exports = {getDoc, setDoc, postToDiscord, postFileToDiscord};
+/* A "game" on a week's slate = a Sleeper matchup_id shared by exactly two
+   rosters. Playoff weeks only pair the teams still alive (byes and unpaired
+   teams have no matchup_id), and rounds aren't published until the round
+   before finishes — so "how many games are there?" decides whether anyone
+   can make a pick at all. */
+function countGames(rawMatchups) {
+  const sizes = new Map();
+  (rawMatchups || []).forEach((e) => {
+    if (e.matchup_id === null || e.matchup_id === undefined) return;
+    sizes.set(e.matchup_id, (sizes.get(e.matchup_id) || 0) + 1);
+  });
+  let games = 0;
+  sizes.forEach((n) => { if (n === 2) games++; });
+  return games;
+}
+
+async function fetchGameCount(leagueId, week) {
+  const res = await fetch(`https://api.sleeper.app/v1/league/${leagueId}/matchups/${week}`);
+  if (!res.ok) return 0;
+  return countGames(await res.json());
+}
+
+/* False once the NFL regular season is over (Sleeper then reports the post/off
+   season, where week numbers can restart) — nothing should post after that. */
+function seasonIsActive(nflState) {
+  const t = nflState.season_type;
+  return t !== "post" && t !== "off" && (nflState.week || 1) <= 18;
+}
+
+function playoffStartWeek(league) {
+  return (league && league.settings && league.settings.playoff_week_start) || 15;
+}
+
+module.exports = {getDoc, setDoc, postToDiscord, postFileToDiscord, countGames, fetchGameCount, seasonIsActive, playoffStartWeek};

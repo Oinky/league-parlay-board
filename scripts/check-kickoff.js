@@ -1,5 +1,5 @@
 const fs = require("fs");
-const {getDoc} = require("./lib");
+const {getDoc, fetchGameCount, seasonIsActive} = require("./lib");
 
 const LEAGUE_ID = process.env.SLEEPER_LEAGUE_ID;
 
@@ -12,6 +12,11 @@ function setOutput(shouldRun) {
 
 async function main() {
   const nflState = await (await fetch("https://api.sleeper.app/v1/state/nfl")).json();
+  if (!seasonIsActive(nflState)) {
+    console.log("Season is over — no board snapshot.");
+    setOutput(false);
+    return;
+  }
   const week = nflState.week || 1;
   const league = await (await fetch(`https://api.sleeper.app/v1/league/${LEAGUE_ID}`)).json();
   const season = league.season;
@@ -49,7 +54,11 @@ async function main() {
   // Fire from 10 minutes before kickoff up to 30 minutes after — the extra
   // slack on the back end absorbs GitHub's scheduling delays so a late run
   // still catches it instead of missing the window entirely.
-  const shouldRun = minutesToKickoff <= 10 && minutesToKickoff >= -30;
+  let shouldRun = minutesToKickoff <= 10 && minutesToKickoff >= -30;
+  if (shouldRun && (await fetchGameCount(LEAGUE_ID, week)) === 0) {
+    console.log(`No games on week ${week}'s slate — nothing to screenshot.`);
+    shouldRun = false;
+  }
   setOutput(shouldRun);
 }
 

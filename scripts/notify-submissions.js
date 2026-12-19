@@ -1,13 +1,14 @@
-const {getDoc, setDoc, postToDiscord} = require("./lib");
+const {getDoc, setDoc, postToDiscord, playoffStartWeek} = require("./lib");
 
 const LEAGUE_ID = process.env.SLEEPER_LEAGUE_ID;
-const POINTS_TABLE = {2: 1, 3: 3, 4: 6, 5: 10, 6: 15};
+const POINTS_TABLE = {1: 1, 2: 1, 3: 3, 4: 6, 5: 10, 6: 15};
 
 async function main() {
   const nflState = await (await fetch("https://api.sleeper.app/v1/state/nfl")).json();
-  const currentWeek = nflState.week || 1;
+  const currentWeek = Math.min(nflState.week || 1, 18);
   const league = await (await fetch(`https://api.sleeper.app/v1/league/${LEAGUE_ID}`)).json();
   const season = league.season;
+  const playoffStart = playoffStartWeek(league);
 
   // League membership is only needed to fill in names, and most runs (every
   // 5 minutes, all week) find nothing new to post — so fetch it lazily, once,
@@ -94,7 +95,7 @@ async function main() {
       const potential = pick.potentialPoints ?? POINTS_TABLE[pick.legs.length] ?? "?";
       const verb = pick.editedByAdmin ? "updated (admin)" : "placed";
       const msg = [
-        `🎟️ **${teamName}** ${verb} a parlay — Week ${pick.week ?? week}`,
+        `🎟️ **${teamName}** ${verb} a parlay — Week ${pick.week ?? week}${(pick.week ?? week) >= playoffStart ? " (Playoffs)" : ""}`,
         legsList,
         `Potential: **${potential} pts** (${pick.legs.length}-leg, all-or-nothing)`,
       ].join("\n");
