@@ -784,6 +784,11 @@
   @media (max-width:340px){
     .odds-bar{display:none;}   /* very small phones: the percentage is what matters */
   }
+
+  .playoff-tag{
+    font-size:11px; font-weight:600; color:var(--warn); background:var(--warn-soft);
+    padding:2px 9px; border-radius:980px;
+  }
 </style>
 </head>
 <body>
@@ -895,7 +900,7 @@
   <main id="playoffs-list"></main>
 </div>
 
-<footer class="pagefoot">Scoring &amp; matchups pulled live from Sleeper. Points: 2 legs=1 · 3=3 · 4=6 · 5=10 · 6=15, all legs must hit. Picks close once any team has scored, and open only once the prior week is final.</footer>
+<footer class="pagefoot">Scoring &amp; matchups pulled live from Sleeper. Points: 2 legs=1 · 3=3 · 4=6 · 5=10 · 6=15, all legs must hit (playoff weeks have fewer games, so fewer legs; a lone game is a 1-leg pick worth 1). Picks close once any team has scored, and open only once the prior week is final.</footer>
 
 <div id="modal-root"></div>
 <div id="toast-root" aria-live="polite"></div>
@@ -927,8 +932,18 @@ firebase.initializeApp(FIREBASE_CONFIG);
 const db = firebase.firestore();
 
 /* Parlay leg-count -> points, all-or-nothing */
-const POINTS_TABLE = {2:1, 3:3, 4:6, 5:10, 6:15};
+/* Parlay leg-count -> points. A 1-leg pick only exists in a playoff week with a
+   single game on the slate (e.g. the championship); it's worth the lowest tier. */
+const POINTS_TABLE = {1:1, 2:1, 3:3, 4:6, 5:10, 6:15};
 const MIN_LEGS = 2, MAX_LEGS = 6;
+
+/* How many legs a week allows depends on how many games are on its slate:
+   regular season = 6 games (2 to 6 legs); playoffs have fewer games, so the
+   limits shrink to fit (e.g. 2 games = exactly 2 legs, 1 game = 1 leg). */
+function legLimits(slateSize){
+  return {min: Math.min(MIN_LEGS, slateSize), max: Math.min(MAX_LEGS, slateSize)};
+}
+function isPlayoffWeek(week){ return week >= S.playoffStart; }
 
 /* =========================================================================
    STATE (in-memory only — resets on reload, nothing sensitive stored client side)
@@ -942,6 +957,7 @@ const S = {
   nflSeasonType: "regular",
   playoffStart: 15,
   regularWeeks: 14,
+  lastWeek: 14,             // last week with matchups (regular season + any published playoff weeks)
   selectedWeek: 1,
   screen: 'board',
   currentUserId: "",
@@ -981,8 +997,12 @@ async function loadLeagueMeta(){
   S.season = league.season;
   S.nflWeek = nflState.week || 1;
   S.nflSeasonType = nflState.season_type || "regular";
+  // After the NFL regular season Sleeper reports the post/off season, where week
+  // numbers can restart. Treat that as "season complete" so nothing looks live.
+  if(S.nflSeasonType === 'post' || S.nflSeasonType === 'off') S.nflWeek = Math.max(S.nflWeek, 19);
   S.playoffStart = (league.settings && league.settings.playoff_week_start) ? league.settings.playoff_week_start : 15;
   S.regularWeeks = Math.max(1, S.playoffStart - 1);
+  S.lastWeek = S.regularWeeks;
 
   const rosterByOwner = {};
   rosters.forEach(r => { rosterByOwner[r.owner_id] = r.roster_id; });
@@ -999,7 +1019,22 @@ async function loadLeagueMeta(){
   S.usersById = {};
   S.users.forEach(u => S.usersById[u.userId] = u);
 
-  S.selectedWeek = Math.min(Math.max(1, S.nflWeek), S.regularWeeks);
+  S.selectedWeek = Math.min(Math.max(1, S.nflWeek), S.lastWeek);
+}
+
+/* Fantasy playoff weeks only exist once Sleeper has published their matchups
+   (the bracket isn't known until the round before finishes). Extend the
+   season's last week to the latest playoff week that actually has games. */
+async function resolveSeasonBounds(){
+  S.lastWeek = S.regularWeeks;
+  try{
+    const hi = Math.min(18, S.nflWeek);
+    const weeks = [];
+    for(let w=S.playoffStart; w<=hi; w++) weeks.push(w);
+    const results = await Promise.all(weeks.map(w=>loadMatchupsForWeek(w).catch(()=>[])));
+    weeks.forEach((w,i)=>{ if(results[i].length > 0) S.lastWeek = Math.max(S.lastWeek, w); });
+  }catch(e){ console.error('Could not check for playoff weeks:', e); }
+  S.selectedWeek = Math.min(Math.max(1, S.nflWeek), S.lastWeek);
 }
 
 /* Caches the in-flight PROMISE (not just the resolved value) so concurrent
@@ -1144,7 +1179,7 @@ function loadDefenseVsPositionStats(positions){
     }
 
     const weeks = [];
-    for(let w=1; w<=Math.max(S.nflWeek-1,0); w++) weeks.push(w);
+    for(let w=1; w<=Math.min(Math.max(S.nflWeek-1,0), 18); w++) weeks.push(w);
     const statsByWeek = await Promise.all(weeks.map(w=>loadStatsForWeek(w)));
 
     const totals = {}, games = {};
@@ -1269,7 +1304,7 @@ async function deleteParlay(userId, week){
    SCORING
    ========================================================================= */
 function scoreParlay(pick, matchups){
-  if(!pick || !pick.legs || pick.legs.length < MIN_LEGS) return null;
+  if(!pick || !pick.legs || pick.legs.length < legLimits(matchups.length).min) return null;
   const byId = new Map(matchups.map(m=>[m.matchupId, m]));
   for(const leg of pick.legs){
     const m = byId.get(leg.matchupId);
@@ -1292,7 +1327,7 @@ async function computeScoreboard(){
     fadeByUser[u.userId] = {};
   });
 
-  const lastCompleted = S.nflWeek - 1;
+  const lastCompleted = Math.min(S.nflWeek - 1, S.lastWeek);
   const weeks = [];
   for(let w=1; w<=Math.max(lastCompleted,0); w++) weeks.push(w);
 
@@ -1726,7 +1761,7 @@ async function renderPlayoffsScreen(){
 
 async function computeTransactionCounts(){
   const weeks = [];
-  for(let w=1; w<=S.nflWeek; w++) weeks.push(w);
+  for(let w=1; w<=Math.min(S.nflWeek, 18); w++) weeks.push(w);
   const allTx = await Promise.all(weeks.map(w=>loadTransactionsForWeek(w)));
   const txs = allTx.flat().filter(t=>t.status==='complete' && (t.adds || t.drops));
 
@@ -1844,7 +1879,9 @@ async function renderStatsScreen(){
 function renderHeader(){
   document.getElementById('league-name').textContent = S.league.name || "The Parlay Board";
   document.getElementById('league-season-label').textContent =
-    `${S.season} season · week ${S.nflWeek}${S.nflSeasonType!=='regular' ? ' · '+S.nflSeasonType : ''}`;
+    S.nflWeek > 18
+      ? `${S.season} season · complete`
+      : `${S.season} season · week ${S.nflWeek}${isPlayoffWeek(S.nflWeek) && S.nflWeek <= S.lastWeek ? ' · playoffs' : ''}${S.nflSeasonType!=='regular' && S.nflSeasonType!=='pre' ? ' · '+S.nflSeasonType : ''}`;
 
   const sel = document.getElementById('who-select');
   sel.innerHTML = `<option value="">Who are you?</option>` +
@@ -1885,8 +1922,8 @@ function renderScoreboard(){
 function renderWeekSelect(){
   const sel = document.getElementById('week-select');
   let html = '';
-  for(let w=1; w<=S.regularWeeks; w++){
-    html += `<option value="${w}" ${w===S.selectedWeek?'selected':''}>Week ${w}${w===S.nflWeek?' (current)':''}</option>`;
+  for(let w=1; w<=S.lastWeek; w++){
+    html += `<option value="${w}" ${w===S.selectedWeek?'selected':''}>Week ${w}${isPlayoffWeek(w)?' · Playoffs':''}${w===S.nflWeek?' (current)':''}</option>`;
   }
   sel.innerHTML = html;
 }
@@ -2058,7 +2095,7 @@ async function renderYourSlip(matchups, parlays){
 
   const week = S.selectedWeek, userId = S.currentUserId;
   const u = S.usersById[userId];
-  title.textContent = `${u.teamName}'s slip — week ${week}`;
+  title.textContent = `${u.teamName}'s slip — week ${week}${isPlayoffWeek(week) ? ' · playoffs' : ''}`;
   const pick = parlays[S.currentUserId];
   const started = weekHasStarted(matchups);
   const final = isWeekFinal(S.selectedWeek);
@@ -2071,12 +2108,22 @@ async function renderYourSlip(matchups, parlays){
   }
 
   if(!openWeek){
-    if(S.selectedWeek > S.nflWeek){
+    const waitingForPlayoffs = S.nflWeek > S.lastWeek && S.nflWeek <= 18 && S.nflWeek >= S.playoffStart && S.lastWeek < S.playoffStart;
+    const seasonOver = S.nflWeek > S.lastWeek && !waitingForPlayoffs;
+    if(matchups.length === 0){
+      sub.textContent = "There are no games on this week's slate.";
+    } else if(S.selectedWeek > S.nflWeek){
       sub.textContent = "This week hasn't opened yet.";
+    } else if(waitingForPlayoffs && S.selectedWeek === S.lastWeek){
+      sub.textContent = `Playoff matchups for week ${S.nflWeek} haven’t been published by Sleeper yet — picks open as soon as they are.`;
+    } else if(seasonOver && S.selectedWeek === S.lastWeek){
+      sub.textContent = "The season is complete — final results are in.";
     } else if(!previousWeekEnded(S.selectedWeek)){
       sub.textContent = "Picks open once the previous week is final.";
-    } else if(started || final){
-      sub.textContent = "Picks are closed — the early games have already kicked off.";
+    } else if(final){
+      sub.textContent = "You didn't place a parlay this week.";
+    } else if(started){
+      sub.textContent = isPlayoffWeek(week) ? "Picks are closed — this playoff round has already kicked off." : "Picks are closed — the early games have already kicked off.";
     } else {
       sub.textContent = "You didn't place a parlay this week.";
     }
@@ -2084,7 +2131,11 @@ async function renderYourSlip(matchups, parlays){
     return;
   }
 
-  sub.textContent = 'Pick 2 to 6 winners. Get every leg right to score.';
+  const lim = legLimits(matchups.length);
+  sub.textContent = (isPlayoffWeek(week) ? 'Playoff week. ' : '') + (lim.max <= 1
+    ? 'Pick the winner of the game on the slate.'
+    : lim.min === lim.max ? `Pick the winners of all ${lim.max} games. Get every leg right to score.`
+    : `Pick ${lim.min} to ${lim.max} winners. Get every leg right to score.`);
   const prevContext = week >= 2 ? await getPrevWeekContext(week - 1, userId) : null;
   if(week !== S.selectedWeek || userId !== S.currentUserId) return; // selection changed mid-load
   mountBuilder(box, {matchups, forUserId:userId, isAdminEdit:false, prevContext, week});
@@ -2233,7 +2284,7 @@ async function renderScheduleScreen(){
   list.innerHTML = skeletonCardHtml(6);
 
   const weeks = [];
-  for(let w=1; w<=S.regularWeeks; w++) weeks.push(w);
+  for(let w=1; w<=S.lastWeek; w++) weeks.push(w);
   const allMatchups = await Promise.all(weeks.map(w=>loadMatchupsForWeek(w)));
 
   list.innerHTML = weeks.map((w,i)=>{
@@ -2241,7 +2292,7 @@ async function renderScheduleScreen(){
     if(matchups.length===0) return '';
     const final = isWeekFinal(w);
     return `<div class="schedule-week">
-      <h3 class="schedule-week-title">Week ${w}${w===S.nflWeek?' <span class="current-tag">Current</span>':''}</h3>
+      <h3 class="schedule-week-title">Week ${w}${isPlayoffWeek(w)?' <span class="playoff-tag">Playoffs</span>':''}${w===S.nflWeek?' <span class="current-tag">Current</span>':''}</h3>
       <div class="schedule-matchups">
         ${matchups.map(m=>`
           <div class="schedule-row">
@@ -2307,7 +2358,7 @@ async function renderTransactionsScreen(){
   list.innerHTML = skeletonCardHtml(3) + skeletonCardHtml(3) + skeletonCardHtml(3);
 
   const weeks = [];
-  for(let w=1; w<=S.nflWeek; w++) weeks.push(w);
+  for(let w=1; w<=Math.min(S.nflWeek, 18); w++) weeks.push(w);
 
   const [playersMap, allTx] = await Promise.all([
     loadPlayersMap(),
@@ -2394,12 +2445,13 @@ function matchupRowHtml(m, ownMid, legs, ctx){
 function mountBuilder(container, {matchups, forUserId, isAdminEdit, prefillLegs, prevContext, week, onSaved}){
   const legs = prefillLegs ? [...prefillLegs] : [];
   const ownMid = ownMatchupIdFor(forUserId, matchups);
+  const slate = matchups.length, lim = legLimits(slate);
   const rowsHtml = ()=> matchups.map(m=>matchupRowHtml(m, ownMid, legs, prevContext)).join('');
 
   container.innerHTML = `
   <div class="builder">
     <div class="builder-top">
-      <div class="leg-counter">Legs selected: <b class="leg-count">${legs.length}</b> / ${MAX_LEGS} (min ${MIN_LEGS})</div>
+      <div class="leg-counter">Legs selected: <b class="leg-count">${legs.length}</b> / ${lim.max}${lim.min<lim.max ? ` (min ${lim.min})` : ''}</div>
     </div>
     <div class="matchup-picker">${rowsHtml()}</div>
     <div class="builder-warn-slot"></div>
@@ -2425,7 +2477,7 @@ function mountBuilder(container, {matchups, forUserId, isAdminEdit, prefillLegs,
     } else if(idx>=0){
       legs[idx] = {matchupId, rosterId};        // switch side
     } else {
-      if(legs.length>=MAX_LEGS) return;
+      if(legs.length>=lim.max) return;
       legs.push({matchupId, rosterId});
     }
     picker.innerHTML = rowsHtml();
@@ -2434,7 +2486,7 @@ function mountBuilder(container, {matchups, forUserId, isAdminEdit, prefillLegs,
   });
 
   submitBtn.addEventListener('click', async ()=>{
-    const err = validateLegs(legs, ownMid);
+    const err = validateLegs(legs, ownMid, slate);
     if(err){ showWarn(err); return; }
     showWarn('');
     submitBtn.disabled = true; submitBtn.textContent = 'Locking in…';
@@ -2482,11 +2534,16 @@ function mountBuilder(container, {matchups, forUserId, isAdminEdit, prefillLegs,
   });
 }
 
-function validateLegs(legs, ownMid){
-  if(legs.length < MIN_LEGS) return `Pick at least ${MIN_LEGS} legs.`;
-  if(legs.length > MAX_LEGS) return `You can't pick more than ${MAX_LEGS} legs.`;
+/* `slate` = how many games are on this week's slate. The "own matchup" rule
+   is: you can only include your own game when you pick EVERY game on the
+   slate — in the regular season that's the 6-leg parlay; in the playoffs it's
+   the full (smaller) slate. */
+function validateLegs(legs, ownMid, slate){
+  const {min, max} = legLimits(slate);
+  if(legs.length < min) return min <= 1 ? 'Pick the game.' : `Pick at least ${min} legs.`;
+  if(legs.length > max) return `You can't pick more than ${max} legs.`;
   const includesOwn = legs.some(l=>l.matchupId===ownMid);
-  if(includesOwn && legs.length !== 6) return `Your own matchup can only be included in a full 6-leg parlay.`;
+  if(includesOwn && legs.length !== max) return max <= 1 ? null : `Your own matchup can only be included when you pick every game on the slate (${max} legs).`;
   return null;
 }
 
@@ -2697,7 +2754,7 @@ function csvEscape(val){
 async function buildSeasonCsvRows(){
   const rows = [['Week','Team','Owner','Legs','LegCount','Result','Points']];
   const weeks = [];
-  for(let w=1; w<=S.regularWeeks; w++) weeks.push(w);
+  for(let w=1; w<=S.lastWeek; w++) weeks.push(w);
   const weekData = await Promise.all(weeks.map(w=>Promise.all([loadParlaysForWeek(w), loadMatchupsForWeek(w)])));
   for(let i=0; i<weeks.length; i++){
     const w = weeks[i];
@@ -2769,6 +2826,7 @@ async function init(){
   initThemeToggle();
   try{
     await loadLeagueMeta();
+    await resolveSeasonBounds();
   }catch(e){
     document.querySelector('main').innerHTML = `<p class="state-msg">Couldn't load the league from Sleeper. Double-check the league ID at the top of the file.<br><small>${escapeHtml(e.message)}</small></p>`;
     return;
